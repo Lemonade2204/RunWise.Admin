@@ -3,6 +3,7 @@
 @inject SupabaseAdminClient Supabase
 @inject AdminSession Session
 @inject NavigationManager Nav
+@inject ILogger<Login> Log
 
 <PageTitle>Sign in · RunWise Admin</PageTitle>
 
@@ -62,9 +63,13 @@
             Session.SignIn(admin.Id, admin.Email);
             Nav.NavigateTo("/");
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            error = "Couldn't reach Supabase. Check your connection and try again.";
+            // The real reason goes to the server log (Render: Logs); the page stays general
+            Log.LogError(ex, "Sign-in failed");
+            error = ex is FormatException
+                ? "The Supabase secret key on the server looks wrong (extra characters?). Set it again."
+                : "Couldn't reach Supabase. Check your connection and try again.";
         }
         finally
         {

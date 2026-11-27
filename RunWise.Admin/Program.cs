@@ -5,6 +5,12 @@ var builder = WebApplication.CreateBuilder(args);
 
 // Supabase settings. The secret key comes from user-secrets (local) or an environment variable (hosted).
 var supabase = builder.Configuration.GetSection("Supabase").Get<SupabaseOptions>() ?? new SupabaseOptions();
+// Keys pasted into a host's dashboard often bring a space, line break or quotes along,
+// and a header with those makes every Supabase request throw
+static string CleanKey(string? key) => (key ?? "").Trim().Trim('"', '\'').Trim();
+supabase.Url = CleanKey(supabase.Url);
+supabase.PublishableKey = CleanKey(supabase.PublishableKey);
+supabase.SecretKey = CleanKey(supabase.SecretKey);
 if (string.IsNullOrWhiteSpace(supabase.Url) || string.IsNullOrWhiteSpace(supabase.PublishableKey))
     throw new InvalidOperationException("Supabase:Url and Supabase:PublishableKey are missing from appsettings.json.");
 if (string.IsNullOrWhiteSpace(supabase.SecretKey))
