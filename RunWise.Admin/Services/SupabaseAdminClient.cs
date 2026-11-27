@@ -7,7 +7,7 @@ namespace RunWise.Admin.Services;
 
 public sealed record AdminUser(string Id, string Email);
 
-// An account from Supabase Auth, joined with its profile and run totals for the Users page
+
 public sealed record UserRow(
     string Id,
     string Email,
@@ -22,19 +22,30 @@ public sealed record UserRow(
     public DateTime? LastRunAt { get; init; }
 }
 
-// Only what the dashboard needs from a run: no routes or health values. HasHeartRate only says
-// whether heart rate was recorded (to measure Health Connect use), never the bpm itself.
-public sealed record RunRow(string UserId, double DistanceKm, int DurationSeconds, DateTime StartedAt, bool HasHeartRate = false);
 
-// Talks to Supabase from the server. Requests made with the secret key bypass Row Level Security,
-// so every caller must already be a signed-in admin (the layout only renders pages for admins).
+public sealed record RunRow(string UserId, double DistanceKm, int DurationSeconds, DateTime StartedAt, bool HasHeartRate = false, string Id = "")
+{
+ 
+    public RunSource Source => Guid.TryParse(Id, out var g)
+        ? g.Version switch { 3 => RunSource.WatchRun, 5 => RunSource.WatchWalk, _ => RunSource.RunWise }
+        : RunSource.RunWise;
+
+
+    public bool LooksWrong => DistanceKm > 100
+        || (DurationSeconds > 0 && DistanceKm / (DurationSeconds / 3600.0) > 25 && DistanceKm > 0.5);
+}
+
+public enum RunSource { RunWise, WatchRun, WatchWalk }
+
+public sealed record ProfileRow(string Id, bool HasBasics, int? Age, string? Gender, IReadOnlyList<string> Allergies, bool HasFoodsToAvoid);
+
+public sealed record SchemaStatus(bool ProfileDietary, bool RunHeartRateSeries);
+
+
 public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options, ILogger<SupabaseAdminClient> log)
 {
-    private const int PageSize = 1000;   // Supabase returns at most 1000 rows per request by default
+    private const int PageSize = 1000;  
 
-    // ---------- Sign-in ----------
-
-    // Checks the password with Supabase Auth, then that the account is in the admins table
     public async Task<(AdminUser? Admin, string? Error)> SignInAsync(string email, string password)
     {
         using var req = Request(HttpMethod.Post, "/auth/v1/token?grant_type=password", secret: false,
@@ -57,9 +68,6 @@ public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options
         }
         return (new AdminUser(id, Str(user, "email") ?? email), null);
     }
-
-    // Error is set when the check itself failed (bad secret key, missing table), so that
-    // isn't confused with "this account isn't an admin"
     public async Task<(bool IsAdmin, string? Error)> IsAdminAsync(string userId)
     {
         if (!Guid.TryParse(userId, out _)) return (false, null);
@@ -138,17 +146,35 @@ public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options
         return names;
     }
 
-    // Disabling bans the account in Supabase Auth: it can't sign in, and existing sessions stop refreshing
     public async Task<string?> SetDisabledAsync(string userId, bool disabled)
     {
         if (!Guid.TryParse(userId, out _)) return "Unknown user.";
         using var req = Request(HttpMethod.Put, $"/auth/v1/admin/users/{userId}", secret: true,
-            new { ban_duration = disabled ? "876000h" : "none" });   // ~100 years, or lift the ban
+            new { ban_duration = disabled ? "876000h" : "none" });  
         using var resp = await http.SendAsync(req);
         return resp.IsSuccessStatusCode ? null : $"Couldn't update the account ({(int)resp.StatusCode}).";
     }
 
-    // Same email the app's "Forgot password" sends
+    public async Task<string?> DeleteUserAsync(string userId)
+    {
+        if (!Guid.TryParse(userId, out _)) return "Unknown user.";
+        using var req = Request(HttpMethod.Post, "/rest/v1/rpc/admin_delete_user", secret: true, new { p_user = userId });
+        using var resp = await http.SendAsync(req);
+        if (resp.IsSuccessStatusCode) return null;
+
+        var body = await resp.Content.ReadAsStringAsync();
+        log.LogError("Deleting user {User} failed: {Status} {Body}", userId, resp.StatusCode, body);
+        if ((int)resp.StatusCode == 404 || body.Contains("PGRST202"))
+            return "The delete function isn't set up yet. Run admin_delete_user.sql in the Supabase SQL Editor.";
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (Str(doc.RootElement, "message") is string msg) return $"Couldn't delete the account: {msg}";
+        }
+        catch (JsonException) { }
+        return $"Couldn't delete the account ({(int)resp.StatusCode}).";
+    }
+
     public async Task<string?> SendPasswordResetAsync(string email)
     {
         using var req = Request(HttpMethod.Post, "/auth/v1/recover", secret: false, new { email });
@@ -172,12 +198,83 @@ public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options
         {
             if (Str(r, "user_id") is not string owner || Date(r, "datecreated") is not DateTime started) continue;
             var hasHeartRate = r.TryGetProperty("avg_heart_rate", out var hr) && hr.ValueKind == JsonValueKind.Number;
-            runs.Add(new RunRow(owner, Num(r, "distance_km"), (int)Num(r, "duration_seconds"), started, hasHeartRate));
+            runs.Add(new RunRow(owner, Num(r, "distance_km"), (int)Num(r, "duration_seconds"), started, hasHeartRate, Str(r, "id") ?? ""));
         }
         return runs;
     }
 
-    // One account for the user detail page, with its username
+    // ---------- Profiles (Insights) ----------
+    public async Task<List<ProfileRow>> GetProfilesAsync(bool withDietary)
+    {
+        var columns = "id,weight_kg,height_cm,dateofbirth,gender" + (withDietary ? ",allergies,foods_to_avoid" : "");
+        var today = DateTime.UtcNow.Date;
+        var list = new List<ProfileRow>();
+        await foreach (var p in PagedAsync($"/rest/v1/profiles?select={columns}&order=id"))
+        {
+            if (Str(p, "id") is not string id) continue;
+            var dob = Date(p, "dateofbirth");
+            int? age = null;
+            if (dob is DateTime d && d.Year > 1900)
+            {
+                var a = today.Year - d.Year - (today < d.Date.AddYears(today.Year - d.Year) ? 1 : 0);
+                if (a is >= 5 and <= 110) age = a;
+            }
+            var gender = Str(p, "gender");
+            var hasBasics = Num(p, "weight_kg") > 0 && Num(p, "height_cm") > 0 && dob != null && !string.IsNullOrWhiteSpace(gender);
+
+            var allergies = new List<string>();
+            if (p.TryGetProperty("allergies", out var al) && al.ValueKind == JsonValueKind.Array)
+                allergies.AddRange(al.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.String).Select(a => a.GetString()!));
+            var avoid = !string.IsNullOrWhiteSpace(Str(p, "foods_to_avoid"));
+
+            list.Add(new ProfileRow(id, hasBasics, age, gender?.Trim().ToLowerInvariant(), allergies, avoid));
+        }
+        return list;
+    }
+
+    public async Task<SchemaStatus> GetSchemaStatusAsync() =>
+        new(await ColumnExistsAsync("profiles", "allergies"), await ColumnExistsAsync("runs", "heart_rate_series"));
+
+    private async Task<bool> ColumnExistsAsync(string table, string column)
+    {
+        using var req = Request(HttpMethod.Get, $"/rest/v1/{table}?select={column}&limit=1", secret: true);
+        using var resp = await http.SendAsync(req);
+        return resp.IsSuccessStatusCode;   
+    }
+
+    public Task<int?> CountRunsWithHeartRateGraphAsync() =>
+        CountAsync("/rest/v1/runs?select=id&heart_rate_series=not.is.null");
+
+
+    private async Task<int?> CountAsync(string path)
+    {
+        using var req = Request(HttpMethod.Get, path + "&limit=1", secret: true);
+        req.Headers.Add("Prefer", "count=exact");
+        using var resp = await http.SendAsync(req);
+        if (!resp.IsSuccessStatusCode) return null;
+        var range = resp.Content.Headers.TryGetValues("Content-Range", out var values) ? values.FirstOrDefault()
+                  : resp.Headers.TryGetValues("Content-Range", out var v2) ? v2.FirstOrDefault() : null;
+        return range != null && int.TryParse(range[(range.IndexOf('/') + 1)..], out var total) ? total : null;
+    }
+
+    public async Task<(bool? HasBasics, bool? HasAllergies)> GetProfileStatusAsync(string userId, bool withDietary)
+    {
+        if (!Guid.TryParse(userId, out _)) return (null, null);
+        var columns = "weight_kg,height_cm,dateofbirth,gender" + (withDietary ? ",allergies,foods_to_avoid" : "");
+        await foreach (var p in PagedAsync($"/rest/v1/profiles?select={columns}&id=eq.{userId}"))
+        {
+            var basics = Num(p, "weight_kg") > 0 && Num(p, "height_cm") > 0 && Date(p, "dateofbirth") != null
+                         && !string.IsNullOrWhiteSpace(Str(p, "gender"));
+            bool? allergies = withDietary
+                ? (p.TryGetProperty("allergies", out var al) && al.ValueKind == JsonValueKind.Array && al.GetArrayLength() > 0)
+                  || !string.IsNullOrWhiteSpace(Str(p, "foods_to_avoid"))
+                : null;
+            return (basics, allergies);
+        }
+        return (false, withDietary ? false : null);
+    }
+
+
     public async Task<UserRow?> GetUserAsync(string userId)
     {
         if (!Guid.TryParse(userId, out _)) return null;
@@ -202,8 +299,6 @@ public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options
         return row with { Username = string.IsNullOrEmpty(username) ? null : username };
     }
 
-    // ---------- Plumbing ----------
-
     private async IAsyncEnumerable<JsonElement> PagedAsync(string path)
     {
         for (int offset = 0; ; offset += PageSize)
@@ -227,8 +322,6 @@ public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options
         var key = secret ? options.SecretKey : options.PublishableKey;
         var req = new HttpRequestMessage(method, options.Url.TrimEnd('/') + path);
         req.Headers.Add("apikey", key);
-        // New sb_secret_ keys go only in "apikey" (Supabase turns them into the service role).
-        // Older service_role keys are JWTs ("eyJ…") and also go in Authorization.
         if (secret && key.StartsWith("eyJ", StringComparison.Ordinal))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         if (body != null) req.Content = JsonContent.Create(body);
@@ -247,7 +340,10 @@ public sealed class SupabaseAdminClient(HttpClient http, SupabaseOptions options
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     private static double Num(JsonElement e, string name) =>
-        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
+        !e.TryGetProperty(name, out var v) ? 0
+        : v.ValueKind == JsonValueKind.Number ? v.GetDouble()
+        : v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d
+        : 0;
 
     private static DateTime? Date(JsonElement e, string name) =>
         Str(e, name) is string s && DateTime.TryParse(s, CultureInfo.InvariantCulture,

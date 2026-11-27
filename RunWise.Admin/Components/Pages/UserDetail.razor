@@ -3,6 +3,7 @@
 @inject AdminSession Session
 @inject AdminClock Clock
 @inject IJSRuntime JS
+@inject NavigationManager Nav
 @inject ILogger<UserDetail> Log
 
 <PageTitle>@(user?.Username ?? user?.Email ?? "User") · RunWise Admin</PageTitle>
@@ -37,6 +38,7 @@ else
             {
                 <button class="btn btn-sm @(user.Disabled ? "btn-outline-success" : "btn-outline-danger")" disabled="@busy"
                         @onclick="ToggleDisabledAsync">@(user.Disabled ? "Enable" : "Disable")</button>
+                <button class="btn btn-sm btn-danger" disabled="@busy" @onclick="DeleteAsync">Delete account</button>
             }
         </div>
     </div>
@@ -58,6 +60,14 @@ else
                     <dd>@(user.LastSignInAt is DateTime s ? Clock.ToLocal(s).ToString("MMM d, yyyy · h:mm tt") : "Never")</dd>
                     <dt>Last run</dt>
                     <dd>@(runs.Count > 0 ? Clock.ToLocal(runs[0].StartedAt).ToString("MMM d, yyyy · h:mm tt") : "No runs yet")</dd>
+                    <dt>Profile setup</dt>
+                    <dd>
+                        @if (profileBasics == true) { <span class="badge text-bg-success">Complete</span> }
+                        else if (profileBasics == false) { <span class="badge text-bg-warning">Not finished</span> <span class="text-muted small">asked again at next sign-in</span> }
+                        else { <span class="text-muted">–</span> }
+                    </dd>
+                    <dt>Food allergies</dt>
+                    <dd>@(profileAllergies switch { true => "Set (filtered from food recommendations)", false => "None set", _ => "–" })</dd>
                     <dt>App version</dt>
                     <dd class="text-muted">Not reported by the app yet</dd>
                     <dt>User ID</dt>
@@ -109,13 +119,17 @@ else
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
                     <thead>
-                        <tr><th>Date</th><th class="text-end">Distance</th><th class="text-end">Time</th><th class="text-end">Pace</th><th class="text-center">Heart rate</th></tr>
+                        <tr><th>Date</th><th>Source</th><th class="text-end">Distance</th><th class="text-end">Time</th><th class="text-end">Pace</th><th class="text-center">Heart rate</th></tr>
                     </thead>
                     <tbody>
                         @foreach (var r in runs.Take(RecentLimit))
                         {
                             <tr>
-                                <td>@Clock.ToLocal(r.StartedAt).ToString("ddd, MMM d, yyyy · h:mm tt")</td>
+                                <td>
+                                    @Clock.ToLocal(r.StartedAt).ToString("ddd, MMM d, yyyy · h:mm tt")
+                                    @if (r.LooksWrong) { <span class="badge text-bg-danger ms-1" title="Over 100 km or faster than 25 km/h: probably a GPS error">Check</span> }
+                                </td>
+                                <td class="small">@(r.Source switch { RunSource.WatchRun => "Watch", RunSource.WatchWalk => "Watch walk", _ => "RunWise" })</td>
                                 <td class="text-end">@r.DistanceKm.ToString("N2") km</td>
                                 <td class="text-end">@AdminStats.Duration(r.DurationSeconds)</td>
                                 <td class="text-end">@AdminStats.Pace(r.DistanceKm, r.DurationSeconds)</td>
@@ -128,7 +142,8 @@ else
         }
     </div>
     <p class="text-muted small mt-2">
-        Route maps, heart rate values, meals and injury risk aren't shown here: they stay private to the user.
+        Route maps, heart rate values, body measurements, which foods they're allergic to, meals and injury risk
+        aren't shown here: they stay private to the user.
         Opening this page is recorded in the server log.
     </p>
 }
@@ -141,6 +156,8 @@ else
     private UserRow? user;
     private List<RunRow> runs = new();
     private List<WeekTotal> weekly = new();
+    private bool? profileBasics;
+    private bool? profileAllergies;
     private bool loading;
     private bool notFound;
     private bool busy;
@@ -158,6 +175,12 @@ else
             {
                 runs = await Supabase.GetRunsAsync(since: null, userId: user.Id);   // newest first
                 weekly = AdminStats.Weekly(runs, Clock, 12);
+                try
+                {
+                    var schema = await Supabase.GetSchemaStatusAsync();
+                    (profileBasics, profileAllergies) = await Supabase.GetProfileStatusAsync(user.Id, schema.ProfileDietary);
+                }
+                catch (Exception ex) { Log.LogWarning(ex, "Profile status for {User} failed", user.Id); }
                 // Audit trail: who looked at whose account
                 Log.LogInformation("Admin {Admin} viewed user {User}", Session.Email, user.Id);
             }
@@ -197,6 +220,31 @@ else
         Log.LogInformation("Admin {Admin} {Action} user {User}", Session.Email, disable ? "disabled" : "enabled", user.Id);
         user = user with { Disabled = disable };
         Show($"{user.Email} is now {(disable ? "disabled" : "enabled")}.", error: false);
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (user == null) return;
+        // Can't be undone, so the admin has to type the email rather than just click OK
+        var typed = await JS.InvokeAsync<string?>("prompt",
+            $"Permanently delete {user.Email}?\n\n" +
+            $"This deletes the account, its {runs.Count} run(s), meals, training plan and profile. It can't be undone.\n" +
+            "Challenges they host are handed to the next member.\n\n" +
+            "Type the email to confirm:");
+        if (typed == null) return;
+        if (!string.Equals(typed.Trim(), user.Email, StringComparison.OrdinalIgnoreCase))
+        {
+            Show("The email didn't match, so nothing was deleted.", error: true);
+            return;
+        }
+
+        busy = true;
+        var err = await Supabase.DeleteUserAsync(user.Id);
+        busy = false;
+        if (err != null) { Show(err, error: true); return; }
+
+        Log.LogWarning("Admin {Admin} deleted user {User} ({Runs} runs)", Session.Email, user.Id, runs.Count);
+        Nav.NavigateTo("users");
     }
 
     private async Task SendResetAsync()

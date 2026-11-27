@@ -7,12 +7,9 @@ public sealed record RetentionResult(int Days, int Eligible, int Retained)
     public double Share => Eligible > 0 ? (double)Retained / Eligible : 0;
 }
 
-// Totals across all users for the dashboard. Pure functions over the run and user lists.
 public static class AdminStats
 {
     public static DateTime WeekStart(DateTime localDate) => localDate.Date.AddDays(-(((int)localDate.DayOfWeek + 6) % 7)); // Monday
-
-    // Runs and km per Monday-to-Sunday week, oldest first, ending with the current week
     public static List<WeekTotal> Weekly(IEnumerable<RunRow> runs, AdminClock clock, int weeks)
     {
         var thisWeek = WeekStart(clock.Today);
@@ -24,7 +21,6 @@ public static class AdminStats
             .ToList();
     }
 
-    // Of the users who signed up at least `days` days ago, how many recorded a run `days` or more days after signing up
     public static RetentionResult Retention(IEnumerable<UserRow> users, IEnumerable<RunRow> runs, int days)
     {
         var cutoff = DateTime.UtcNow.AddDays(-days);

@@ -9,4 +9,8 @@
     <UserSecretsId>runwise-admin-6f1c2e8a-4b7d-4c1e-9a3f-2d5b8e0c7a41</UserSecretsId>
   </PropertyGroup>
 
+  <ItemGroup>
+    <PackageReference Include="QuestPDF" Version="2026.9.2" />
+  </ItemGroup>
+
 </Project>

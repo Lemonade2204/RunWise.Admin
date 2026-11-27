@@ -1,0 +1,42 @@
+@inject StatsReport Report
+@inject IJSRuntime JS
+@inject AdminSession Session
+@inject ILogger<StatsPdfButton> Log
+
+@* Builds the statistics PDF on the server and hands it to the browser as a download *@
+<button class="btn btn-sm btn-primary" @onclick="DownloadAsync" disabled="@busy">
+    @(busy ? "Making PDF…" : "Download PDF")
+</button>
+@if (error != null)
+{
+    <span class="text-danger small ms-2">@error</span>
+}
+
+@code {
+    private bool busy;
+    private string? error;
+
+    private async Task DownloadAsync()
+    {
+        if (!Session.IsSignedIn) return;
+        busy = true;
+        error = null;
+        try
+        {
+            var pdf = await Report.BuildAsync();
+            using var stream = new MemoryStream(pdf);
+            using var streamRef = new DotNetStreamReference(stream);
+            await JS.InvokeVoidAsync("runwiseDownload", Report.FileName(), "application/pdf", streamRef);
+            Log.LogInformation("Admin {Admin} downloaded the statistics PDF", Session.Email);
+        }
+        catch (Exception ex)
+        {
+            Log.LogError(ex, "Making the statistics PDF failed");
+            error = "Couldn't make the PDF. Try again.";
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+}

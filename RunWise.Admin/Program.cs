@@ -17,6 +17,10 @@ builder.Services.AddSingleton(supabase);
 builder.Services.AddHttpClient<SupabaseAdminClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddScoped<AdminSession>();
 builder.Services.AddSingleton<AdminClock>();   // dates shown in Philippine time (Display:TimeZone)
+builder.Services.AddScoped<StatsReport>();     // "Download PDF" statistics report
+
+// QuestPDF is free under its Community license (individuals and companies under $1M yearly revenue)
+QuestPDF.Settings.License = QuestPDF.Infrastructure.LicenseType.Community;
 
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();

@@ -1,0 +1,374 @@
+@page "/insights"
+@inject SupabaseAdminClient Supabase
+@inject AdminClock Clock
+@inject ILogger<Insights> Log
+
+<PageTitle>Insights · RunWise Admin</PageTitle>
+
+<div class="d-flex align-items-center justify-content-between mb-3">
+    <div>
+        <h1 class="h3 mb-0">Insights</h1>
+        <div class="text-muted small">How people get started, who uses RunWise and what needs a look. Totals only.</div>
+    </div>
+    <div class="d-flex align-items-center gap-2">
+        <button class="btn btn-sm btn-outline-secondary" @onclick="LoadAsync" disabled="@loading">Refresh</button>
+        <StatsPdfButton />
+    </div>
+</div>
+
+@if (error != null)
+{
+    <div class="alert alert-danger">@error</div>
+}
+else if (loading && users == null)
+{
+    <p class="text-muted">Loading…</p>
+}
+else if (users != null && runs != null && profiles != null && schema != null)
+{
+    @* ---------- Database check: the app's newer migrations ---------- *@
+    @if (!schema.ProfileDietary || !schema.RunHeartRateSeries)
+    {
+        <div class="alert alert-warning">
+            <div class="fw-semibold mb-1">The database is missing parts the app now uses</div>
+            <ul class="mb-1">
+                @if (!schema.ProfileDietary)
+                {
+                    <li>Food allergies aren't saved to accounts yet. Run <code>supabase/migrations/20261123_profile_dietary.sql</code>.</li>
+                }
+                @if (!schema.RunHeartRateSeries)
+                {
+                    <li>Heart rate graphs aren't saved with runs yet. Run <code>supabase/migrations/20261124_run_heart_rate_series.sql</code>.</li>
+                }
+            </ul>
+            <div class="small">Open the Supabase SQL Editor, paste the file from the RunWise app repo and run it, then refresh this page.</div>
+        </div>
+    }
+    else
+    {
+        <div class="alert alert-success py-2 small">Database is up to date with the app (food allergies and saved heart rate graphs).</div>
+    }
+
+    <div class="row g-4 mb-4">
+        @* ---------- Sign-up funnel ---------- *@
+        <div class="col-lg-7">
+            <div class="panel h-100">
+                <h2 class="h6 mb-1">Getting started</h2>
+                <p class="text-muted small mb-3">Where new users drop off, as a share of everyone who signed up.</p>
+                @foreach (var step in funnel)
+                {
+                    <div class="mb-3">
+                        <div class="d-flex justify-content-between">
+                            <span class="fw-semibold">@step.Label</span>
+                            <span>@step.Count <span class="text-muted small">(@Share(step.Count, users.Count))</span></span>
+                        </div>
+                        <div class="meter"><div class="meter-fill" style="width:@Pct(step.Count, users.Count)%"></div></div>
+                        <div class="text-muted small">@step.Hint</div>
+                    </div>
+                }
+            </div>
+        </div>
+
+        @* ---------- Needs attention ---------- *@
+        <div class="col-lg-5">
+            <div class="panel h-100">
+                <h2 class="h6 mb-3">Needs attention</h2>
+                <ul class="attention-list">
+                    <li>
+                        <span class="attention-count @(unconfirmedOld > 0 ? "warn" : "")">@unconfirmedOld</span>
+                        <span>accounts never confirmed their email (3+ days old). They can't sign in until they do.</span>
+                    </li>
+                    <li>
+                        <span class="attention-count @(setupMissing > 0 ? "warn" : "")">@setupMissing</span>
+                        <span>confirmed users haven't finished profile setup (weight, height, birthday, gender).</span>
+                    </li>
+                    <li>
+                        <span class="attention-count @(neverRan > 0 ? "warn" : "")">@neverRan</span>
+                        <span>users signed up a week or more ago and never logged a run.</span>
+                    </li>
+                    <li>
+                        <span class="attention-count @(badRuns.Count > 0 ? "bad" : "")">@badRuns.Count</span>
+                        <span>runs look like GPS errors (over 100 km, or faster than 25 km/h). They skew totals and injury risk. Listed below.</span>
+                    </li>
+                </ul>
+                <a href="users" class="small">Open Users ›</a>
+            </div>
+        </div>
+    </div>
+
+    <div class="row g-4 mb-4">
+        @* ---------- Who uses RunWise ---------- *@
+        <div class="col-lg-6">
+            <div class="panel h-100">
+                <h2 class="h6 mb-1">Who uses RunWise</h2>
+                <p class="text-muted small mb-3">From the profile setup: @withAge of @profiles.Count profiles have a birthday, @withGender a gender.</p>
+                <div class="row g-4">
+                    <div class="col-sm-7">
+                        <div class="small fw-semibold text-muted mb-2">AGE</div>
+                        @foreach (var (label, count) in ageGroups)
+                        {
+                            <div class="d-flex justify-content-between small"><span>@label</span><span>@count</span></div>
+                            <div class="meter mb-2"><div class="meter-fill" style="width:@Pct(count, ageGroups.Max(a => a.Count))%"></div></div>
+                        }
+                    </div>
+                    <div class="col-sm-5">
+                        <div class="small fw-semibold text-muted mb-2">GENDER</div>
+                        @foreach (var (label, count) in genders)
+                        {
+                            <div class="d-flex justify-content-between small"><span>@label</span><span>@count</span></div>
+                            <div class="meter mb-2"><div class="meter-fill" style="width:@Pct(count, genders.Max(g => g.Count))%"></div></div>
+                        }
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        @* ---------- Run sources ---------- *@
+        <div class="col-lg-6">
+            <div class="panel h-100">
+                <h2 class="h6 mb-1">Where runs come from</h2>
+                <p class="text-muted small mb-3">Tracked with the phone's GPS in RunWise, or imported from a watch through Health Connect.</p>
+                @foreach (var (label, list) in sourcePeriods)
+                {
+                    var total = list.Count;
+                    <div class="mb-3">
+                        <div class="d-flex justify-content-between small mb-1">
+                            <span class="fw-semibold">@label</span><span class="text-muted">@total.ToString("N0") runs and walks</span>
+                        </div>
+                        <div class="split-bar" role="img" aria-label="@SourcesDescription(label, list)">
+                            @foreach (var s in Sources)
+                            {
+                                var n = list.Count(r => r.Source == s.Source);
+                                if (n > 0)
+                                {
+                                    <div style="width:@Pct(n, total)%;background:@s.Color" title="@s.Label: @n"></div>
+                                }
+                            }
+                        </div>
+                    </div>
+                }
+                <div class="d-flex flex-wrap gap-3 small mb-3">
+                    @foreach (var s in Sources)
+                    {
+                        <span><span class="legend-dot" style="background:@s.Color"></span>@s.Label · @runs.Count(r => r.Source == s.Source)</span>
+                    }
+                </div>
+                <div class="text-muted small">
+                    Heart rate graphs saved with runs:
+                    <strong>@(hrGraphs is int g ? g.ToString("N0") : "–")</strong>
+                    @if (hrGraphs is null) { <span>(needs the heart rate migration)</span> }
+                    else { <span>of @runs.Count(r => r.HasHeartRate).ToString("N0") runs with heart rate</span> }
+                </div>
+            </div>
+        </div>
+    </div>
+
+    @* ---------- Food allergies ---------- *@
+    <div class="panel mb-4">
+        <div class="d-flex flex-wrap justify-content-between align-items-baseline gap-2 mb-1">
+            <h2 class="h6 mb-0">Food allergies and foods avoided</h2>
+            @if (schema.ProfileDietary)
+            {
+                <span class="small">@withDiet of @profiles.Count users set at least one (@Share(withDiet, profiles.Count))</span>
+            }
+        </div>
+        <p class="text-muted small mb-3">Food recommendations leave these foods out for each user. Use the totals to check the Filipino dish list still has enough choices.</p>
+        @if (!schema.ProfileDietary)
+        {
+            <p class="text-muted small mb-0">Shown once the food allergy migration has been run.</p>
+        }
+        else if (withDiet == 0)
+        {
+            <p class="text-muted small mb-0">No one has set food allergies yet.</p>
+        }
+        else
+        {
+            <div class="allergy-grid">
+                @foreach (var (label, count) in allergens)
+                {
+                    <div>
+                        <div class="d-flex justify-content-between small"><span>@label</span><span>@count</span></div>
+                        <div class="meter mb-2"><div class="meter-fill heart" style="width:@Pct(count, allergens.Max(a => a.Count))%"></div></div>
+                    </div>
+                }
+            </div>
+        }
+    </div>
+
+    @* ---------- Runs that look like GPS errors ---------- *@
+    <div class="panel p-0 mb-4">
+        <div class="d-flex justify-content-between align-items-baseline p-3 pb-0">
+            <h2 class="h6 mb-0">Runs that look wrong</h2>
+            <span class="text-muted small">@(badRuns.Count == 0 ? "None" : $"Newest {Math.Min(BadRunLimit, badRuns.Count)} of {badRuns.Count}")</span>
+        </div>
+        @if (badRuns.Count == 0)
+        {
+            <p class="text-muted p-3 mb-0">No suspicious runs. Every run is under 100 km and slower than 25 km/h.</p>
+        }
+        else
+        {
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr><th>Date</th><th>User</th><th class="text-end">Distance</th><th class="text-end">Time</th><th class="text-end">Speed</th><th>Source</th></tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var r in badRuns.Take(BadRunLimit))
+                        {
+                            var u = usersById.GetValueOrDefault(r.UserId);
+                            <tr>
+                                <td class="small">@Clock.ToLocal(r.StartedAt).ToString("MMM d, yyyy · h:mm tt")</td>
+                                <td><a href="users/@r.UserId" class="text-reset">@(u?.Username ?? u?.Email ?? "Unknown user")</a></td>
+                                <td class="text-end">@r.DistanceKm.ToString("N1") km</td>
+                                <td class="text-end">@AdminStats.Duration(r.DurationSeconds)</td>
+                                <td class="text-end">@Speed(r)</td>
+                                <td class="small">@SourceLabel(r.Source)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <p class="text-muted small px-3 pt-2">The user can fix or delete these in the app (History › Edit). Reaching out from the Users page is the only way to change them.</p>
+        }
+    </div>
+}
+
+@code {
+    private const int BadRunLimit = 15;
+
+    private sealed record SourceStyle(RunSource Source, string Label, string Color);
+    private static readonly SourceStyle[] Sources =
+    {
+        new(RunSource.RunWise, "RunWise (phone GPS)", "#4A6CF7"),
+        new(RunSource.WatchRun, "Watch runs", "#16A34A"),
+        new(RunSource.WatchWalk, "Watch walks", "#E0A100"),
+    };
+
+    // Keys the app stores in profiles.allergies, with the names it shows
+    private static readonly (string Key, string Label)[] AllergenNames =
+    {
+        ("peanuts", "Peanuts"), ("tree_nuts", "Tree nuts"), ("milk", "Milk / dairy"), ("eggs", "Eggs"),
+        ("fish", "Fish"), ("shellfish", "Shellfish"), ("soy", "Soy"), ("wheat", "Wheat / gluten"),
+        ("sesame", "Sesame"), ("pork", "No pork (diet)"),
+    };
+
+    private sealed record FunnelStep(string Label, int Count, string Hint);
+
+    private List<UserRow>? users;
+    private List<RunRow>? runs;
+    private List<ProfileRow>? profiles;
+    private SchemaStatus? schema;
+    private int? hrGraphs;
+    private Dictionary<string, UserRow> usersById = new();
+
+    private List<FunnelStep> funnel = new();
+    private List<(string Label, int Count)> ageGroups = new();
+    private List<(string Label, int Count)> genders = new();
+    private List<(string Label, int Count)> allergens = new();
+    private List<(string Label, List<RunRow> Runs)> sourcePeriods = new();
+    private List<RunRow> badRuns = new();
+    private int withAge, withGender, withDiet;
+    private int unconfirmedOld, setupMissing, neverRan;
+
+    private bool loading;
+    private string? error;
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        loading = true;
+        error = null;
+        try
+        {
+            schema = await Supabase.GetSchemaStatusAsync();
+            users = await Supabase.GetUsersAsync();
+            runs = await Supabase.GetRunsAsync(since: null);
+            profiles = await Supabase.GetProfilesAsync(withDietary: schema.ProfileDietary);
+            hrGraphs = schema.RunHeartRateSeries ? await Supabase.CountRunsWithHeartRateGraphAsync() : null;
+            Build();
+        }
+        catch (Exception ex)
+        {
+            Log.LogError(ex, "Loading insights failed");
+            error = "Couldn't load data from Supabase. Check the secret key and that the admins table exists.";
+        }
+        finally
+        {
+            loading = false;
+        }
+    }
+
+    private void Build()
+    {
+        usersById = users!.ToDictionary(u => u.Id);
+        var profileById = profiles!.ToDictionary(p => p.Id);
+        var runners = runs!.Select(r => r.UserId).ToHashSet();
+        var recentRunners = runs!.Where(r => r.StartedAt >= DateTime.UtcNow.AddDays(-30)).Select(r => r.UserId).ToHashSet();
+
+        var confirmed = users!.Count(u => u.EmailConfirmed);
+        var setUp = users!.Count(u => profileById.TryGetValue(u.Id, out var p) && p.HasBasics);
+        funnel = new()
+        {
+            new("Signed up", users!.Count, "Created an account"),
+            new("Confirmed email", confirmed, "Entered the code from the confirmation email"),
+            new("Finished profile setup", setUp, "Weight, height, birthday and gender (asked right after sign-up)"),
+            new("Logged a first run", users!.Count(u => runners.Contains(u.Id)), "Tracked in RunWise or imported from a watch"),
+            new("Ran in the last 30 days", users!.Count(u => recentRunners.Contains(u.Id)), "Still active"),
+        };
+
+        unconfirmedOld = users!.Count(u => !u.EmailConfirmed && u.CreatedAt <= DateTime.UtcNow.AddDays(-3));
+        setupMissing = users!.Count(u => u.EmailConfirmed && !(profileById.TryGetValue(u.Id, out var p) && p.HasBasics));
+        neverRan = users!.Count(u => u.CreatedAt <= DateTime.UtcNow.AddDays(-7) && !runners.Contains(u.Id));
+        badRuns = runs!.Where(r => r.LooksWrong).OrderByDescending(r => r.StartedAt).ToList();
+
+        // Age groups and gender
+        withAge = profiles!.Count(p => p.Age.HasValue);
+        ageGroups = new()
+        {
+            ("Under 18", profiles!.Count(p => p.Age < 18)),
+            ("18–24", profiles!.Count(p => p.Age is >= 18 and <= 24)),
+            ("25–34", profiles!.Count(p => p.Age is >= 25 and <= 34)),
+            ("35–44", profiles!.Count(p => p.Age is >= 35 and <= 44)),
+            ("45–54", profiles!.Count(p => p.Age is >= 45 and <= 54)),
+            ("55+", profiles!.Count(p => p.Age >= 55)),
+            ("Not set", profiles!.Count(p => !p.Age.HasValue)),
+        };
+        withGender = profiles!.Count(p => !string.IsNullOrEmpty(p.Gender));
+        genders = new()
+        {
+            ("Male", profiles!.Count(p => p.Gender == "male")),
+            ("Female", profiles!.Count(p => p.Gender == "female")),
+            ("Other", profiles!.Count(p => p.Gender == "other")),
+            ("Prefer not to say", profiles!.Count(p => p.Gender == "prefer_not_to_say")),
+            ("Not set", profiles!.Count(p => string.IsNullOrEmpty(p.Gender))),
+        };
+
+        // Food allergies, most common first; "Other foods" = their own list of foods to avoid
+        withDiet = profiles!.Count(p => p.Allergies.Count > 0 || p.HasFoodsToAvoid);
+        allergens = AllergenNames
+            .Select(a => (a.Label, profiles!.Count(p => p.Allergies.Contains(a.Key))))
+            .Append(("Other foods (own list)", profiles!.Count(p => p.HasFoodsToAvoid)))
+            .OrderByDescending(a => a.Item2)
+            .ToList();
+
+        sourcePeriods = new()
+        {
+            ("Last 30 days", runs!.Where(r => r.StartedAt >= DateTime.UtcNow.AddDays(-30)).ToList()),
+            ("All time", runs!),
+        };
+    }
+
+    private static string SourceLabel(RunSource s) => Sources.First(x => x.Source == s).Label;
+
+    private static string Speed(RunRow r) =>
+        r.DurationSeconds > 0 ? $"{r.DistanceKm / (r.DurationSeconds / 3600.0):N1} km/h" : "–";
+
+    private static string Share(int part, int whole) => whole > 0 ? ((double)part / whole).ToString("P0") : "–";
+
+    private static string Pct(double value, double max) =>
+        (max <= 0 ? 0 : Math.Max(value > 0 ? 2 : 0, 100.0 * value / max)).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+
+    private static string SourcesDescription(string label, List<RunRow> list) =>
+        $"{label}: " + string.Join(", ", Sources.Select(s => $"{s.Label} {list.Count(r => r.Source == s.Source)}"));
+}
