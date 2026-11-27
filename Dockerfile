@@ -3,10 +3,10 @@
 #   Supabase__SecretKey = sb_secret_...
 # in the host's dashboard.
 
-# Same SDK as the dev PC (dotnet --list-sdks). Plain "sdk:10.0" built a site without
-# _framework/blazor.web.js, so every page stayed blank.
-FROM mcr.microsoft.com/dotnet/sdk:10.0.302 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
+# Restore from the .csproj alone (cached between builds). Needs RequiresAspNetWebAssets=true
+# in the .csproj, or blazor.web.js is left out and every page is blank.
 COPY RunWise.Admin/RunWise.Admin.csproj RunWise.Admin/
 RUN dotnet restore RunWise.Admin/RunWise.Admin.csproj
 COPY RunWise.Admin/ RunWise.Admin/

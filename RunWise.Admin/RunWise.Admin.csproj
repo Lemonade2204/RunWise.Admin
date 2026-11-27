@@ -7,6 +7,9 @@
     <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
     <!-- Where `dotnet user-secrets` keeps the Supabase secret key (outside the repo) -->
     <UserSecretsId>runwise-admin-6f1c2e8a-4b7d-4c1e-9a3f-2d5b8e0c7a41</UserSecretsId>
+    <!-- Always restore the package with _framework/blazor.web.js. The SDK only adds it when it sees
+         .razor files, and the Dockerfile restores with just this .csproj (blank site without it). -->
+    <RequiresAspNetWebAssets>true</RequiresAspNetWebAssets>
   </PropertyGroup>
 
   <ItemGroup>
